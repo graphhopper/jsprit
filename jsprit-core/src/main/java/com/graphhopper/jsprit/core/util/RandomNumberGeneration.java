@@ -41,6 +41,16 @@ public class RandomNumberGeneration {
         reset(random);
     }
 
+    /**
+     * Resets the given generator to the default seed by calling {@link Random#setSeed(long)} on it.
+     * <p>
+     * The generator must support {@link Random#setSeed(long)}. Some implementations, such as
+     * {@link java.util.concurrent.ThreadLocalRandom} and those returned by {@code Random.from(...)},
+     * do not support setting the seed and throw {@link UnsupportedOperationException}.
+     *
+     * @param random the generator to reset
+     * @throws UnsupportedOperationException if {@code random} does not support setting the seed
+     */
     public static void reset(Random random) {
         random.setSeed(DEFAULT_SEED);
     }
