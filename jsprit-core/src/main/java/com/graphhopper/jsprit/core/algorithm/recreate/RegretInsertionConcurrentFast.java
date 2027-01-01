@@ -28,7 +28,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 /**
  * Insertion based on regret approach.
@@ -224,9 +226,14 @@ public class RegretInsertionConcurrentFast extends AbstractInsertionStrategy {
             }
         }
         try {
-            executor.invokeAll(tasks);
+            // invokeAll does not throw if a task fails, the exception only surfaces through the future
+            for (Future<Void> future : executor.invokeAll(tasks)) {
+                future.get();
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        } catch (ExecutionException e) {
             throw new RuntimeException(e);
         }
     }
