@@ -24,6 +24,7 @@ import com.graphhopper.jsprit.core.algorithm.state.StateManager;
 import com.graphhopper.jsprit.core.problem.Location;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
 import com.graphhopper.jsprit.core.problem.constraint.ConstraintManager;
+import com.graphhopper.jsprit.core.problem.constraint.HardRouteConstraint;
 import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.job.Service;
 import com.graphhopper.jsprit.core.problem.job.Shipment;
@@ -39,6 +40,8 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -445,6 +448,41 @@ class RegretInsertionFastBehaviorTest {
             double ratio = Math.max(seqSolution.getCost(), concSolution.getCost()) /
                     Math.min(seqSolution.getCost(), concSolution.getCost());
             assertTrue(ratio < 1.5, "Sequential and concurrent costs should be within 50% of each other");
+        }
+
+        @Test
+        @DisplayName("Concurrent should propagate exceptions thrown while evaluating insertions")
+        void concurrentPropagatesExceptions() {
+            VehicleRoutingProblem vrp = createStandardProblem();
+            StateManager stateManager = new StateManager(vrp);
+            ConstraintManager constraintManager = new ConstraintManager(vrp, stateManager);
+            IllegalStateException failure = new IllegalStateException("constraint failed");
+            // only fails for existing routes: these are evaluated by the executor's tasks, new routes by the calling thread
+            constraintManager.addConstraint((HardRouteConstraint) insertionContext -> {
+                if (!insertionContext.getRoute().isEmpty()) throw failure;
+                return true;
+            });
+
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try {
+                VehicleRoutingAlgorithm vra = Jsprit.Builder.newInstance(vrp)
+                        .addCoreStateAndConstraintStuff(true)
+                        .setStateAndConstraintManager(stateManager, constraintManager)
+                        .setExecutorService(executor, 2)
+                        .setProperty(Jsprit.Parameter.FAST_REGRET, "true")
+                        .setProperty(Jsprit.Parameter.ITERATIONS, "1")
+                        // best insertion would evaluate the constraint on the calling thread
+                        .setProperty(Jsprit.Strategy.RANDOM_BEST, "0.")
+                        .buildAlgorithm();
+
+                RuntimeException thrown = assertThrows(RuntimeException.class, vra::searchSolutions);
+
+                Throwable rootCause = thrown;
+                while (rootCause.getCause() != null) rootCause = rootCause.getCause();
+                assertEquals(failure.getMessage(), rootCause.getMessage());
+            } finally {
+                executor.shutdownNow();
+            }
         }
 
         @Test
