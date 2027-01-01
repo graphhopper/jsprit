@@ -49,7 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>
  * This is the only parallelism available for a problem with one vehicle: the insertion strategies run one
  * task per route and otherwise insert job after job. Enabled by {@code Jsprit.Builder.setExecutorService}
- * with a {@link ForkJoinPool} (jsprit's own executor is one) and more than one thread; the thresholds say how
+ * with a {@link ForkJoinPool}, or with jsprit's own {@link RestartableForkJoinExecutor}, and more than one thread; the thresholds say how
  * long a route has to be before the split pays its fork/join costs ({@code <= 0} switches it off).
  */
 public final class ParallelInsertionScan {
@@ -100,27 +100,46 @@ public final class ParallelInsertionScan {
     }
 
     private final ForkJoinPool pool;
+
+    /** Set when the pool belongs to a {@link RestartableForkJoinExecutor}, which replaces the pool between runs. */
+    private final RestartableForkJoinExecutor restartable;
     private final int parallelism;
     private final int minShipmentActivities;
     private final int minServiceActivities;
 
     public ParallelInsertionScan(ForkJoinPool pool, int parallelism, int minShipmentActivities, int minServiceActivities) {
-        if (pool == null) throw new IllegalArgumentException("pool must not be null");
+        this(pool, null, parallelism, minShipmentActivities, minServiceActivities);
+    }
+
+    private ParallelInsertionScan(ForkJoinPool pool, RestartableForkJoinExecutor restartable, int parallelism, int minShipmentActivities, int minServiceActivities) {
+        if (pool == null && restartable == null) throw new IllegalArgumentException("pool must not be null");
         if (parallelism < 2) throw new IllegalArgumentException("parallelism must be at least 2, got " + parallelism);
         this.pool = pool;
+        this.restartable = restartable;
         this.parallelism = parallelism;
         this.minShipmentActivities = minShipmentActivities;
         this.minServiceActivities = minServiceActivities;
     }
 
     /**
-     * The scan for an executor, or null when the executor cannot run it: not a {@link ForkJoinPool} (a fixed
-     * pool could deadlock on the nested tasks), a single thread, or both thresholds off.
+     * The scan for an executor, or null when the executor cannot run it: not a {@link ForkJoinPool} and not a
+     * {@link RestartableForkJoinExecutor} (a fixed pool could deadlock on the nested tasks), a single thread,
+     * or both thresholds off.
      */
     public static ParallelInsertionScan of(ExecutorService executor, int noThreads, int minShipmentActivities, int minServiceActivities) {
-        if (!(executor instanceof ForkJoinPool pool) || noThreads < 2) return null;
+        if (noThreads < 2) return null;
         if (minShipmentActivities <= 0 && minServiceActivities <= 0) return null;
-        return new ParallelInsertionScan(pool, noThreads, minShipmentActivities, minServiceActivities);
+        if (executor instanceof ForkJoinPool pool) {
+            return new ParallelInsertionScan(pool, noThreads, minShipmentActivities, minServiceActivities);
+        }
+        if (executor instanceof RestartableForkJoinExecutor restartable) {
+            return new ParallelInsertionScan(null, restartable, noThreads, minShipmentActivities, minServiceActivities);
+        }
+        return null;
+    }
+
+    private ForkJoinPool pool() {
+        return restartable != null ? restartable.pool() : pool;
     }
 
     public int getParallelism() {
@@ -191,7 +210,7 @@ public final class ParallelInsertionScan {
             final int from = bounds[k], to = bounds[k + 1];
             tasks.add(ForkJoinTask.adapt(() -> scan.scan(from, to)));
         }
-        return pool.invoke(new RecursiveTask<List<R>>() {
+        return pool().invoke(new RecursiveTask<List<R>>() {
             @Override
             protected List<R> compute() {
                 ForkJoinTask.invokeAll(tasks);

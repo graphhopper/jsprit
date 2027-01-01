@@ -122,6 +122,14 @@ public class VehicleRoutingAlgorithmListeners {
     }
 
 
+    public void algorithmTerminated() {
+        for (PrioritizedVRAListener l : algorithmListeners) {
+            if (l.getListener() instanceof AlgorithmTerminatedListener) {
+                ((AlgorithmTerminatedListener) l.getListener()).informAlgorithmTerminated();
+            }
+        }
+    }
+
     public void algorithmStarts(VehicleRoutingProblem problem, VehicleRoutingAlgorithm algorithm, Collection<VehicleRoutingProblemSolution> solutions) {
         for (PrioritizedVRAListener l : algorithmListeners) {
             if (l.getListener() instanceof AlgorithmStartsListener) {

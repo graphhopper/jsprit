@@ -24,8 +24,10 @@ import com.graphhopper.jsprit.core.algorithm.SearchStrategyModule;
 import com.graphhopper.jsprit.core.algorithm.VehicleRoutingAlgorithm;
 import com.graphhopper.jsprit.core.algorithm.acceptor.SchrimpfAcceptance;
 import com.graphhopper.jsprit.core.algorithm.acceptor.SolutionAcceptor;
-import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmEndsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmStartsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmTerminatedListener;
 import com.graphhopper.jsprit.core.algorithm.listener.IterationStartsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.VehicleRoutingAlgorithmListeners;
 import com.graphhopper.jsprit.core.algorithm.module.IndependentRuinAndRecreateModule;
 import com.graphhopper.jsprit.core.algorithm.module.RuinAndRecreateModule;
 import com.graphhopper.jsprit.core.algorithm.recreate.*;
@@ -50,7 +52,6 @@ import com.graphhopper.jsprit.core.util.Solutions;
 
 import java.util.*;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
 
 
 public class Jsprit {
@@ -839,11 +840,12 @@ public class Jsprit {
         if (noThreads > 1) {
             if (es == null) {
                 setupExecutorInternally = true;
-                // a ForkJoinPool, so that the insertion calculators can split long routes over it (nested tasks would deadlock a fixed pool)
-                es = new ForkJoinPool(noThreads);
+                // a ForkJoinPool, so that the insertion calculators can split long routes over it (nested tasks would deadlock a fixed pool).
+                // The wrapper keeps one ExecutorService for the strategies while the pool is shut down after each run and created again for the next.
+                es = new RestartableForkJoinExecutor(noThreads);
             }
         }
-        // the position scan of long routes on several threads; null when the executor is not a ForkJoinPool or there is one thread
+        // the position scan of long routes on several threads; null when the executor cannot run nested tasks or there is one thread
         ParallelInsertionScan parallelScan = ParallelInsertionScan.of(es, noThreads,
             toInteger(getProperty(Parameter.PARALLEL_SCAN_MIN_SHIPMENT_ACTIVITIES.toString())),
             toInteger(getProperty(Parameter.PARALLEL_SCAN_MIN_SERVICE_ACTIVITIES.toString())));
@@ -1344,37 +1346,37 @@ public class Jsprit {
 
 
     private void handleExecutorShutdown(VehicleRoutingAlgorithm vra) {
-        if (setupExecutorInternally) {
-            final Thread hook = new Thread() {
-                public void run() {
-                    if (!es.isShutdown()) {
-                        System.err.println("shutdownHook shuts down executorService");
-                        es.shutdown();
-                    }
+        if (!setupExecutorInternally) return;
+        final RestartableForkJoinExecutor executor = (RestartableForkJoinExecutor) es;
+        // The hook holds only the executor. A hook that reads a field of this Jsprit instance would keep
+        // the StateManager, and through it the problem, alive for as long as the hook stays registered.
+        final Thread[] hook = new Thread[1];
+        hook[0] = registerShutdownHook(executor);
+        // HIGH: the initial solution is built by another AlgorithmStartsListener, and that already uses the pool.
+        vra.getAlgorithmListeners().addListener((AlgorithmStartsListener) (problem, algorithm, solutions) -> {
+            executor.ensureRunning();
+            if (hook[0] == null) hook[0] = registerShutdownHook(executor);
+        }, VehicleRoutingAlgorithmListeners.Priority.HIGH);
+        vra.addListener((AlgorithmTerminatedListener) () -> {
+            executor.shutdown();
+            Thread registered = hook[0];
+            hook[0] = null;
+            if (registered != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(registered);
+                } catch (IllegalStateException alreadyShuttingDown) {
+                    // the JVM is exiting and the hook is running or has run
                 }
-            };
-            Runtime.getRuntime().addShutdownHook(hook);
-            vra.addListener(new AlgorithmEndsListener() {
+            }
+        });
+    }
 
-                @Override
-                public void informAlgorithmEnds(VehicleRoutingProblem problem, Collection<VehicleRoutingProblemSolution> solutions) {
-                    es.shutdown();
-                    Runtime.getRuntime().removeShutdownHook(hook);
-                }
-
-            });
-        }
-//        if (es != null) {
-//
-//            Runtime.getRuntime().addShutdownHook(hook);
-//            vra.addListener(new AlgorithmEndsListener() {
-//                @Override
-//                public void informAlgorithmEnds(VehicleRoutingProblem aProblem,
-//                                                Collection<VehicleRoutingProblemSolution> aSolutions) {
-//                    Runtime.getRuntime().removeShutdownHook(hook);
-//                }
-//            });
-//        }
+    private static Thread registerShutdownHook(RestartableForkJoinExecutor executor) {
+        Thread thread = new Thread(() -> {
+            if (!executor.isShutdown()) executor.shutdown();
+        }, "jsprit-executor-shutdown");
+        Runtime.getRuntime().addShutdownHook(thread);
+        return thread;
     }
 
     String getProperty(String key) {
